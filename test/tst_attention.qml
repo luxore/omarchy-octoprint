@@ -5,126 +5,164 @@ import "../Attention.js" as Attention
 TestCase {
   name: "AttentionTransitions"
 
-  function observation(state, faulted) {
-    return { state: state, faulted: faulted === true }
+  // The helper emits six states, the widget adds unreachable, unknown and
+  // the empty initial state. Columns: active job, intrinsic fault, control.
+  readonly property var statusDomain: ({
+    "":           [false, false, ""],
+    unknown:      [false, false, ""],
+    offline:      [false, false, ""],
+    idle:         [false, false, ""],
+    printing:     [true,  false, "pause"],
+    paused:       [true,  false, "resume"],
+    cancelling:   [true,  false, ""],
+    error:        [false, true,  ""],
+    unreachable:  [false, true,  ""]
+  })
+  readonly property var bits: [false, true]
+
+  function words(alphabet, depth, visit, prefix) {
+    visit(prefix)
+    if (prefix.length === depth) return
+    for (const symbol of alphabet)
+      words(alphabet, depth, visit, prefix.concat([symbol]))
   }
 
-  function test_firstObservationIsQuiet() {
-    compare(Attention.notification(observation("", false), observation("error", true), false), "")
+  function test_transitionRelation() {
+    // These observations contain every field used by notification. Every
+    // adjacent pair is checked, including conflicting state and fault flags.
+    const domain = [{ value: null, state: "", active: false, fault: false }]
+    for (const state of Object.keys(statusDomain)) {
+      for (const flag of bits) {
+        domain.push({ value: { state: state, faulted: flag }, state: state,
+                      active: statusDomain[state][0], fault: flag || statusDomain[state][1] })
+      }
+    }
+    let checked = 0
+    for (const before of domain) {
+      compare(Attention.isActive(before.value), before.active)
+      compare(Attention.isFault(before.value), before.fault)
+      for (const after of domain) {
+        for (const cancel of bits) {
+          // Candidate events are independent. A completion or pause takes
+          // precedence over a simultaneous fault. No event on initialization.
+          const edge = before.state + "/" + after.state
+          const loss = before.active && after.state === "offline"
+          const fault = loss || (after.fault && !before.fault)
+          const paused = after.state === "paused" && edge !== "paused/paused"
+          const done = edge === "printing/idle" && !cancel
+          const priority = Math.max(Number(fault), 2 * Number(paused), 3 * Number(done))
+          const event = before.state && after.state ? ["", "error", "paused", "finished"][priority] : ""
+          compare(Attention.notification(before.value, after.value, cancel), event, edge)
+          checked++
+        }
+      }
+    }
+    compare(checked, 19 * 19 * 2)
   }
 
-  function test_oneInstanceOwnsStatusAndNotifications() {
-    var first = ({ name: "first" })
-    var second = ({ name: "second" })
-    verify(Attention.ownsStatus(first, [first, second]))
-    verify(!Attention.ownsStatus(second, [first, second]))
-    verify(Attention.ownsStatus(first, []))
+  function test_statusOwnership() {
+    // Distinct identities with identical fields, including repeated members,
+    // absent candidates and a not-yet-created instance list.
+    const instances = [{}, {}, {}]
+    let checked = 0
+    function check(list) {
+      const owners = list && list.length ? list.slice(0, 1) : instances
+      for (const instance of instances) {
+        compare(Attention.ownsStatus(instance, list), owners.indexOf(instance) !== -1)
+        checked++
+      }
+    }
+    check(null)
+    words(instances, 3, check, [])
+    compare(checked, 3 * (1 + 1 + 3 + 9 + 27))
   }
 
-  function test_disconnectedPrinterIsQuietAndDimmedInTheBar() {
-    var offlineAfterError = { state: "offline", connected: false, faulted: true }
-    var unreachable = { state: "unreachable", connected: false, faulted: true }
-
-    verify(!Attention.barAlarm(offlineAfterError, false))
-    verify(!Attention.barAlarm(unreachable, false))
-    verify(Attention.barDimmed(offlineAfterError, true))
-    verify(Attention.barDimmed(unreachable, true))
+  function test_barProjection() {
+    const observations = [null]
+    for (const state of Object.keys(statusDomain))
+      for (const connected of bits)
+        for (const flag of bits)
+          observations.push({ state: state, connected: connected, faulted: flag })
+    for (const item of observations) {
+      const connected = Boolean(item && item.connected)
+      const urgent = connected && (item.faulted || item.state === "error")
+      for (const visible of bits)
+        compare(Boolean(Attention.barAlarm(item, visible)), visible ? false : urgent)
+      for (const initialized of bits)
+        compare(Attention.barDimmed(item, initialized), !(initialized && connected))
+    }
+    compare(observations.length, 37)
   }
 
-  function test_connectedFaultRemainsUrgentInTheBar() {
-    var connectedFault = { state: "error", connected: true, faulted: true }
-
-    verify(Attention.barAlarm(connectedFault, false))
-    verify(!Attention.barAlarm(connectedFault, true))
-    verify(!Attention.barDimmed(connectedFault, true))
-    verify(Attention.barDimmed(connectedFault, false))
+  function test_controlProjection() {
+    // Starting, pausing and resuming are reversible. Finishing overrides
+    // every control, even when the reported state and text disagree.
+    const labels = { "": "Working…", pause: "Pause", resume: "Resume" }
+    const text = ["", "Printing", "Paused", "Pausing", "Resuming", "Starting",
+                  "Finishing", "FINISHING", "finishing", "Cancelling", "<other>"]
+    const observations = [null]
+    for (const state of Object.keys(statusDomain))
+      for (const value of text)
+        observations.push({ state: state, stateText: value })
+    for (const item of observations) {
+      const finishing = item && ["Finishing", "FINISHING", "finishing"].indexOf(item.stateText) >= 0
+      const action = item && !finishing ? statusDomain[item.state][2] : ""
+      compare(Attention.pauseAction(item), action)
+      compare(Attention.pauseLabel(item), finishing ? "Finishing…" : labels[action])
+    }
+    compare(observations.length, 100)
   }
 
-  function test_pauseControlMatchesOctoprintTransitions() {
-    compare(Attention.pauseAction({ state: "printing", stateText: "Printing" }), "pause")
-    compare(Attention.pauseAction({ state: "paused", stateText: "Paused" }), "resume")
-    compare(Attention.pauseAction({ state: "paused", stateText: "Pausing" }), "resume")
-    compare(Attention.pauseAction({ state: "printing", stateText: "Resuming" }), "pause")
-    compare(Attention.pauseAction({ state: "printing", stateText: "Starting" }), "pause")
-    compare(Attention.pauseAction({ state: "printing", stateText: "Finishing" }), "")
-    compare(Attention.pauseLabel({ state: "printing", stateText: "Finishing" }), "Finishing…")
-    compare(Attention.pauseLabel({ state: "idle", stateText: "<img src='file:///tmp/x'>" }), "Working…")
+  function test_notificationText() {
+    // Pure formatting only. Build the expected argument vector one glyph at
+    // a time, including repeated delimiters and a leading versus inner dash.
+    const glyphs = { "A": "A", " ": " ", "<": "&lt;", ">": "&gt;", "&": "&amp;", "-": "-", "'": "'" }
+    const fragments = Object.keys(glyphs).concat([
+      "--", "exec", "part-42.gcode", "<img src='file:///tmp/x'>", " & fault"
+    ])
+    const titles = ["Print finished", "Print paused", "Printer error"]
+    let checked = 0
+    words(fragments, 3, function(body) {
+      const plain = body.join("")
+      const rendered = plain.split("").map(function(c, i) {
+        return i === 0 && c === "-" ? "&#45;" : (glyphs[c] || c)
+      }).join("")
+      for (const title of titles) {
+        for (const urgency of [undefined, "normal", "critical"]) {
+          compare(Attention.notificationCommand(title, plain, urgency),
+                  ["omarchy-notification-send", "--app-name", "OctoPrint", "-u",
+                   urgency === undefined ? "normal" : urgency, title, rendered])
+          checked++
+        }
+      }
+    }, [])
+    compare(checked, (1 + 12 + 144 + 1728) * 3 * 3)
   }
 
-  function test_notifications_escape_remote_markup_and_use_the_wrapper_contract() {
-    var command = Attention.notificationCommand(
-      "Printer error",
-      "<img src='file:///tmp/x'> & fault",
-      "critical"
-    )
-    compare(command.length, 7)
-    compare(command[0], "omarchy-notification-send")
-    compare(command[1], "--app-name")
-    compare(command[2], "OctoPrint")
-    compare(command[3], "-u")
-    compare(command[4], "critical")
-    compare(command[5], "Printer error")
-    compare(command[6], "&lt;img src='file:///tmp/x'&gt; &amp; fault")
-
-    command = Attention.notificationCommand("Print paused", "--exec", "normal")
-    compare(command[6], "&#45;-exec")
-  }
-
-  function test_completedPrintNotifies() {
-    compare(Attention.notification(observation("printing", false), observation("idle", false), false), "finished")
-  }
-
-  function test_localCancelSuppressesMissedWireState() {
-    compare(Attention.notification(observation("printing", false), observation("idle", false), true), "")
-  }
-
-  function test_observedCancelDoesNotFinish() {
-    compare(Attention.notification(observation("cancelling", false), observation("idle", false), false), "")
-  }
-
-  function test_pauseNotifiesOnce() {
-    compare(Attention.notification(observation("printing", false), observation("paused", false), false), "paused")
-    compare(Attention.notification(observation("paused", false), observation("paused", false), false), "")
-  }
-
-  function test_activePrintLostToCleanOfflineIsError() {
-    compare(Attention.notification(observation("printing", false), observation("offline", false), false), "error")
-  }
-
-  function test_activePrintLostToTransportIsError() {
-    compare(Attention.notification(observation("printing", false), observation("unreachable", true), false), "error")
-  }
-
-  function test_transportFailureClearsLiveMeasurements() {
-    var unavailable = Attention.unavailable("Network down")
-    compare(unavailable.state, "unreachable")
-    compare(unavailable.stateText, "OctoPrint unreachable")
-    compare(unavailable.connected, false)
-    compare(unavailable.faulted, true)
-    compare(unavailable.errorMessage, "Network down")
-    compare(unavailable.job.name, "")
-    compare(unavailable.progress.completion, null)
-    compare(unavailable.progress.etaAt, null)
-    compare(unavailable.temperature.tool0.actual, null)
-    compare(unavailable.fetchedAt, 0)
-  }
-
-  function test_authAndHelperFailuresDoNotClaimUnreachable() {
-    var auth = Attention.unavailable("OctoPrint authorization is required")
-    compare(auth.state, "unreachable")
-    compare(auth.stateText, "Authorization required")
-    compare(auth.errorMessage, "OctoPrint authorization is required")
-
-    var helper = Attention.unavailable("OctoPrint helper is missing. Reinstall the plugin.")
-    compare(helper.stateText, "Helper unavailable")
-    compare(helper.errorMessage, "OctoPrint helper is missing. Reinstall the plugin.")
-  }
-
-  function test_errorThenFaultedOfflineDoesNotRepeat() {
-    compare(Attention.notification(observation("error", true), observation("offline", true), false), "")
-  }
-
-  function test_cleanOfflineBecomingFaultedIsError() {
-    compare(Attention.notification(observation("offline", false), observation("offline", true), false), "error")
+  function test_unavailableProjection() {
+    // Input consists solely of display strings. Pair every category in both
+    // orders, checking priority and that no previous job or readings survive.
+    const fragments = ["Network down", "OctoPrint helper is missing. Reinstall the plugin.",
+                       "HELPER IS MISSING", "Authorize", "OctoPrint authorization is required",
+                       "AUTHORIZATION"]
+    const categories = [0, 1, 1, 2, 2, 2]
+    const labels = ["OctoPrint unreachable", "Helper unavailable", "Authorization required"]
+    const kinds = ["transport", "helper", "auth"]
+    let checked = 0
+    words([0, 1, 2, 3, 4, 5], 2, function(indices) {
+      const message = indices.map(function(i) { return fragments[i] }).join(" / ")
+      const category = indices.reduce(function(level, i) { return Math.max(level, categories[i]) }, 0)
+      compare(Attention.failureKind(message), kinds[category])
+      compare(Attention.unavailable(message), {
+        configured: true, connected: false, state: "unreachable", stateText: labels[category],
+        faulted: true, errorMessage: message || "OctoPrint status failed",
+        job: { name: "", path: "" },
+        progress: { completion: null, printTime: null, printTimeLeft: null, etaAt: null },
+        temperature: { tool0: { actual: null, target: null }, bed: { actual: null, target: null } },
+        fetchedAt: 0
+      })
+      checked++
+    }, [])
+    compare(checked, 1 + 6 + 36)
   }
 }
